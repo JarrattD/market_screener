@@ -403,8 +403,7 @@ class DestinationAndWorkflowTests(unittest.TestCase):
                 (output.TITLE, "other-sheet", "new-screen-id", False),
                 (output.TITLE, "new-screen-id", "", False)):
             with self.subTest(title=title, sheet_id=sheet_id, wanted=wanted):
-                fake = types.SimpleNamespace(service_account=lambda **kwargs: client_for(title, sheet_id))
-                with patch.dict(sys.modules, {"gspread": fake}):
+                with patch.object(output, "service_account", return_value=client_for(title, sheet_id)):
                     if valid:
                         self.assertEqual(output.open_destination("dummy.json", wanted).id, wanted)
                     else:

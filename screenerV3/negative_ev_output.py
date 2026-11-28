@@ -6,6 +6,7 @@ import os
 import time
 import uuid
 
+from screenerV3.book_margin_sheet_io import read_values, service_account
 from screenerV3.appearance_cooldown import filter_appearances, restore_criteria_order
 
 TITLE = "Negative EV & Positive 5Y FCF Screener"
@@ -59,7 +60,7 @@ def owned(tab):
 
 
 def seal(tab):
-    rows = tab.get_all_values()
+    rows = read_values(tab)
     width = max(map(len, rows)) if rows else 0
     value = {"owner": RUN_OWNER, "content_hash": stable_hash(pad(rows, width))}
     note = SEALED + json.dumps(value, sort_keys=True)
@@ -93,7 +94,7 @@ def write_matrix(sheet, title, rows, overwrite=False, tab_options=None):
         if not overwrite:
             if not owned(tab):
                 raise ValueError("Existing dated output is not owned by this run")
-            existing = pad(tab.get_all_values(), width)
+            existing = pad(read_values(tab), width)
             if existing == rows:
                 return tab
             if tab.get_note("A1") != STAGING + RUN_OWNER:
@@ -105,7 +106,7 @@ def write_matrix(sheet, title, rows, overwrite=False, tab_options=None):
         tab.update(range_name=f"A{offset + 1}", values=rows[offset:offset + 500], value_input_option="RAW")
         if offset + 500 < len(rows):
             time.sleep(1.1)  # Google Sheets per-user write quota, including large audits.
-    actual = pad(tab.get_all_values(), width)
+    actual = pad(read_values(tab), width)
     if actual != rows:
         raise ValueError("Private sheet read-back differs from intended output")
     tab.freeze(rows=1)
@@ -113,10 +114,9 @@ def write_matrix(sheet, title, rows, overwrite=False, tab_options=None):
 
 
 def open_destination(path, spreadsheet_id):
-    import gspread
     if not spreadsheet_id or not isinstance(spreadsheet_id, str):
         raise ValueError("Explicit new-screen spreadsheet ID is required")
-    client = gspread.service_account(filename=path)
+    client = service_account(path)
     sheet = client.open_by_key(spreadsheet_id)
     if sheet.title != TITLE or sheet.id != spreadsheet_id:
         raise ValueError("Unexpected destination; no writes performed")
@@ -144,7 +144,7 @@ def resume_complete(sheet, batch_date, config, *, historical=False):
     if historical and any(not isinstance(receipt.get(key), str) or not receipt[key].strip()
                           for key in ("origin_run_id", "commit")):
         raise ValueError("Historical appearance lacks production origin")
-    actual = tab.get_all_values()
+    actual = read_values(tab)
     width = len(actual[0]) if actual else 0
     if (receipt.get("status") not in ("complete", "complete_with_unresolved")
             or receipt.get("tab_id") != tab.id
@@ -153,13 +153,13 @@ def resume_complete(sheet, batch_date, config, *, historical=False):
             or stable_hash(pad(actual, width)) != receipt.get("content_hash")):
         raise ValueError("Existing completed batch failed verification")
     coverage_tab = sheet.worksheet("Coverage " + title)
-    coverage = coverage_tab.get_all_values()
+    coverage = read_values(coverage_tab)
     if stable_hash(pad(coverage, 2)) != receipt.get("coverage_hash"):
         raise ValueError("Existing coverage verification failed")
     verified_seal(coverage_tab, coverage, 2, receipt.get("origin_run_id"))
     if receipt.get("inputs_hash"):
         inputs_tab = sheet.worksheet("Inputs " + title)
-        inputs = inputs_tab.get_all_values()
+        inputs = read_values(inputs_tab)
         if stable_hash(pad(inputs, 4)) != receipt["inputs_hash"]:
             raise ValueError("Existing inputs verification failed")
         verified_seal(inputs_tab, inputs, 4, receipt.get("origin_run_id"))
@@ -177,6 +177,7 @@ def publish(sheet, batch_date, rows, audit, coverage, config, records=None):
     if existing and existing.get("content_hash") == stable_hash(strings(rows)):
         # Also preserve pre-cooldown completed batches on same-day resume.
         return existing
+    print("Verifying completed Google Sheets history for the appearance cooldown", flush=True)
     rows, coverage = filter_appearances(sheet, batch_date, rows, coverage,
                                         PREFIX, resume_complete, stable_hash)
     if existing:
@@ -195,7 +196,9 @@ def publish(sheet, batch_date, rows, audit, coverage, config, records=None):
         if not owned(candidate):
             raise ValueError("Dated output belongs to another run; no writes performed")
     # Audit and coverage are explicit, not hidden behind an apparently complete result.
-    audit_tab = write_matrix(sheet, "Latest assessment audit", audit, overwrite=True)
+    print("Writing and verifying the Google Sheets assessment audit", flush=True)
+    write_matrix(sheet, "Latest assessment audit", audit, overwrite=True)
+    print("Writing and sealing Google Sheets result and companions", flush=True)
     inputs_tab = None
     if records:
         inputs_tab = write_matrix(sheet, "Inputs " + title, records)
