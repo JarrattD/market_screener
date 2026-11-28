@@ -7,7 +7,7 @@ import json
 import sys
 import time
 from zoneinfo import ZoneInfo
-from screenerV3.completion import london_batch_date
+from screenerV3.completion import london_batch_date, screen_preflight
 from screenerV3.book_margin_calculations import screen_market_cap, screen_book_value, annual_margin, five_year_margins, asset_diagnostics
 from screenerV3.book_margin_output import open_destination, publish, resume_complete
 from screenerV3.book_margin_data import resolved_annual_history
@@ -46,9 +46,12 @@ def age_days(row, assessed):
     except (ValueError, TypeError): return None
 
 async def run(service_account, spreadsheet_id, client=None):
-    sheet = open_destination(service_account, spreadsheet_id)
-    batch_date = london_batch_date()
-    existing = resume_complete(sheet, batch_date, CONFIG)
+    with screen_preflight('Sheets destination'):
+        sheet = open_destination(service_account, spreadsheet_id)
+    with screen_preflight('GitHub run metadata'):
+        batch_date = london_batch_date(retry_metadata=True)
+    with screen_preflight('Sheets dated-result lookup'):
+        existing = resume_complete(sheet, batch_date, CONFIG)
     if existing:
         print('Existing dated book-value results verified; no duplicate run', flush=True)
         return existing
@@ -184,4 +187,3 @@ def main():
         print('Book-value screen failed before verified completion: ' + type(exc).__name__, file=sys.stderr); return 1
     return 0
 if __name__ == '__main__': raise SystemExit(main())
-

@@ -12,7 +12,7 @@ import json
 import sys
 import time
 from zoneinfo import ZoneInfo
-from screenerV3.completion import london_batch_date
+from screenerV3.completion import london_batch_date, screen_preflight
 
 from screenerV3.data_freshness import POLICY, DataFreshnessError, require_quote_current, require_statement_current
 from screenerV3.negative_ev_calculations import enterprise_value, cumulative_fcf
@@ -76,9 +76,12 @@ def ev_fx(profile, balance, rates):
 
 
 async def run(service_account, spreadsheet_id, client=None):
-    sheet = open_destination(service_account, spreadsheet_id)
-    batch_date = london_batch_date()
-    existing = resume_complete(sheet, batch_date, CONFIG)
+    with screen_preflight('Sheets destination'):
+        sheet = open_destination(service_account, spreadsheet_id)
+    with screen_preflight('GitHub run metadata'):
+        batch_date = london_batch_date(retry_metadata=True)
+    with screen_preflight('Sheets dated-result lookup'):
+        existing = resume_complete(sheet, batch_date, CONFIG)
     if existing:
         print("Existing dated negative-EV results verified; no duplicate run", flush=True)
         return existing
@@ -267,4 +270,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

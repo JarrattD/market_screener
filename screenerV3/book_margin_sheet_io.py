@@ -14,6 +14,7 @@ def service_account(filename):
     import gspread
     from gspread.exceptions import APIError
     from gspread.http_client import HTTPClient
+    from requests.exceptions import ChunkedEncodingError, ConnectionError, ProxyError, SSLError, Timeout
 
     class ScreenHTTPClient(HTTPClient):
         last_request = None
@@ -46,6 +47,18 @@ def service_account(filename):
                         retry_after = 0
                     delay = min(60, max(2 ** (attempt + 1), retry_after))
                     print(f"Google Sheets {verb} HTTP {status}; retrying in {delay:g}s",
+                          file=sys.stderr, flush=True)
+                    time.sleep(delay)
+                except (ConnectionError, Timeout, ChunkedEncodingError) as exc:
+                    # The history reader uses GET. Do not replay writes after a
+                    # connection drops: delivery to Sheets may be ambiguous.
+                    kind = f"{type(exc).__module__}.{type(exc).__name__}"
+                    if verb != "GET" or isinstance(exc, (SSLError, ProxyError)) or attempt == RETRY_COUNT:
+                        print(f"Google Sheets {verb} transport failed: {kind} (attempt {attempt + 1})",
+                              file=sys.stderr, flush=True)
+                        raise
+                    delay = min(60, 2 ** (attempt + 1))
+                    print(f"Google Sheets {verb} {kind}; retrying in {delay:g}s",
                           file=sys.stderr, flush=True)
                     time.sleep(delay)
 

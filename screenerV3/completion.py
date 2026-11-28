@@ -3,6 +3,10 @@ import hashlib
 import json
 import os
 import re
+import time
+from contextlib import contextmanager
+import sys
+from urllib.error import HTTPError, URLError
 from urllib.request import urlopen
 from datetime import datetime, timezone
 from pathlib import Path
@@ -112,7 +116,63 @@ def publish_manifest(receipts, batch_date, path='research_completion.json'):
     temporary.replace(target)
     return payload
 
-def london_batch_date():
+class RunMetadataError(RuntimeError):
+    def __init__(self, status=None):
+        self.status = status
+        super().__init__('Workflow metadata lookup failed')
+
+
+@contextmanager
+def screen_preflight(stage):
+    try:
+        yield
+    except Exception as exc:
+        # Do not print URLs, bodies, authentication errors or workbook IDs.
+        status = getattr(exc, 'status', None)
+        if type(status) is not int:
+            status = getattr(exc, 'code', None)
+        if type(status) is not int:
+            status = getattr(getattr(exc, 'response', None), 'status_code', None)
+        status_info = f' (HTTP {status})' if type(status) is int and 100 <= status <= 599 else ''
+        kind = f'{type(exc).__module__}.{type(exc).__name__}'
+        print(f'Pre-scan {stage} failed: {kind}{status_info}', file=sys.stderr, flush=True)
+        raise
+
+
+def _read_run_metadata(repository, run_id, *, retry):
+    url = f'https://api.github.com/repos/{repository}/actions/runs/{run_id}'
+    delays = (2, 4) if retry else ()
+    for attempt in range(len(delays) + 1):
+        try:
+            with urlopen(url, timeout=30) as response:
+                return json.load(response)
+        except HTTPError as exc:
+            if not retry:
+                raise
+            status = exc.code
+            headers = exc.headers or {}
+            retryable = status in (429, 500, 502, 503, 504) or (
+                status == 403 and (
+                    headers.get('Retry-After') is not None
+                    or headers.get('X-RateLimit-Remaining') == '0'))
+            exc.close()
+            if not retryable or attempt == len(delays):
+                raise RunMetadataError(status) from None
+            delay = delays[attempt]
+            try:
+                delay = max(delay, min(60, int(headers.get('Retry-After', 0))))
+            except (TypeError, ValueError):
+                pass
+        except (URLError, TimeoutError):
+            if not retry:
+                raise
+            if attempt == len(delays):
+                raise RunMetadataError() from None
+            delay = delays[attempt]
+        time.sleep(delay)
+
+
+def london_batch_date(*, retry_metadata=False):
     run_id = os.getenv('GITHUB_RUN_ID')
     repository = os.getenv('GITHUB_REPOSITORY')
     if run_id or repository:
@@ -120,11 +180,8 @@ def london_batch_date():
             raise ValueError('Invalid workflow run identity')
         # Public repository GET only; no token or added credential scopes. The original
         # creation date survives reruns after midnight; API failure deliberately blocks.
-        with urlopen(f'https://api.github.com/repos/{repository}/actions/runs/{run_id}', timeout=30) as response:
-            run = json.load(response)
+        run = _read_run_metadata(repository, run_id, retry=retry_metadata)
         if str(run.get('id')) != run_id:
             raise ValueError('Workflow run identity mismatch')
         return run_batch_date(run)
     return datetime.now(ZoneInfo('Europe/London')).date()
-
-
