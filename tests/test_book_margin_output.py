@@ -95,6 +95,72 @@ class OutputTests(unittest.TestCase):
         with patch.object(Tab,'get_all_values',return_value=[['wrong']]):
             with self.assertRaises(ValueError): write_matrix(self.sheet,'test',[['right']])
 
-if __name__=='__main__': unittest.main()
 
 
+
+
+class SheetIOTests(unittest.TestCase):
+    def test_bounded_read_preserves_internal_empty_rows_and_used_width(self):
+        from screenerV3.book_margin_sheet_io import read_values
+        requests = []
+
+        class LargeTab:
+            row_count = 8
+            col_count = 10
+
+            def get(self, area):
+                requests.append(area)
+                return {'A1:J3': [['Ticker', 'Data'], ['A']],
+                        'A4:J6': [[], ['B', '', 'surprise']],
+                        'A7:J8': []}[area]
+
+        utils = types.SimpleNamespace(rowcol_to_a1=lambda row, col: f'J{row}')
+        with patch.dict(sys.modules, {'gspread.utils': utils}):
+            self.assertEqual(read_values(LargeTab(), read_rows=3),
+                             [['Ticker', 'Data', ''], ['A', '', ''], ['', '', ''],
+                              ['', '', ''], ['B', '', 'surprise']])
+        self.assertEqual(requests, ['A1:J3', 'A4:J6', 'A7:J8'])
+
+    def test_read_retries_transient_http_errors_not_ambiguous_mutations(self):
+        from screenerV3 import book_margin_sheet_io as io
+
+        class APIError(Exception):
+            def __init__(self, status, wait=0):
+                self.response = types.SimpleNamespace(status_code=status,
+                                                      headers={'Retry-After': str(wait)})
+
+        class HTTPClient:
+            def __init__(self, *events):
+                self.events = iter(events)
+                self.calls = 0
+
+            def request(self, method, endpoint, **kwargs):
+                self.calls += 1
+                x = next(self.events)
+                if isinstance(x, Exception):
+                    raise x
+                return x
+
+        fake = {'gspread': types.SimpleNamespace(service_account=lambda **kw: kw['http_client']),
+                'gspread.exceptions': types.SimpleNamespace(APIError=APIError),
+                'gspread.http_client': types.SimpleNamespace(HTTPClient=HTTPClient)}
+        with patch.dict(sys.modules, fake), patch.object(io.time, 'sleep') as sleep:
+            client = io.service_account('unused')
+            read = client(APIError(503, 3), APIError(429), 'okay')
+            self.assertEqual(read.request('get', 'private'), 'okay')
+            self.assertEqual(read.calls, 3)
+            sleep.assert_any_call(3)
+            sleep.assert_any_call(4)
+            bad = client(APIError(403))
+            with self.assertRaises(APIError):
+                bad.request('get', 'private')
+            self.assertEqual(bad.calls, 1)
+            post = client(APIError(503))
+            with self.assertRaises(APIError):
+                post.request('post', 'private')
+            self.assertEqual(post.calls, 1)
+            put = client(APIError(503), 'okay')
+            self.assertEqual(put.request('put', 'private', json={'values': [1]}), 'okay')
+
+if __name__ == '__main__':
+    unittest.main()

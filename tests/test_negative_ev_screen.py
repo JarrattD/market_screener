@@ -179,13 +179,11 @@ class DestinationTests(unittest.TestCase):
     def test_explicit_id_and_exact_title_are_required(self):
         class Client:
             def open_by_key(self, key): return types.SimpleNamespace(id=key, title="Wrong Sheet")
-        mock = types.SimpleNamespace(service_account=lambda **kwargs: Client())
-        with patch.dict("sys.modules", {"gspread": mock}):
+        with patch.object(output, "service_account", return_value=Client()):
             with self.assertRaises(ValueError): output.open_destination("dummy-path", "")
             with self.assertRaises(ValueError): output.open_destination("dummy-path", "SHEET_ID")
-        mock = types.SimpleNamespace(service_account=lambda **kwargs: types.SimpleNamespace(
-            open_by_key=lambda key: types.SimpleNamespace(id=key, title=output.TITLE)))
-        with patch.dict("sys.modules", {"gspread": mock}):
+        client = types.SimpleNamespace(open_by_key=lambda key: types.SimpleNamespace(id=key, title=output.TITLE))
+        with patch.object(output, "service_account", return_value=client):
             self.assertEqual(output.open_destination("dummy-path", "SHEET_ID").id, "SHEET_ID")
 
     def test_workflow_production_is_pr_guarded_and_queued(self):
