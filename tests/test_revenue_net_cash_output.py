@@ -1,6 +1,6 @@
 """No-network receipt, immutable companion and calendar cooldown regressions."""
 import copy
-from datetime import date
+from datetime import date, timedelta
 import json
 import sys
 import types
@@ -27,8 +27,26 @@ class Tab:
 class Sheet:
     def __init__(self):
         self.title, self.id, self.tabs = out.TITLE, 'test-private-workbook', []
+        self.reads = []
         self.add_worksheet('Revenue Net Cash Ranked', 100, 11)
-    def worksheets(self): return list(self.tabs)
+    def worksheets(self):
+        self.reads.append("list")
+        return list(self.tabs)
+    def fetch_sheet_metadata(self, params):
+        self.reads.append("batched notes")
+        tabs = {t.title: t for t in self.tabs}
+        return {"sheets": [
+            {"properties": {"sheetId": t.id, "title": t.title},
+             "data": [{"rowData": [{"values": [{"note": t.note}]}]}]}
+            for rng in params["ranges"] for t in [tabs[rng.split("!")[0].strip("'")]]
+        ]}
+    def values_batch_get(self, ranges, params):
+        self.reads.append("batched values")
+        tabs = {t.title: t for t in self.tabs}
+        return {"valueRanges": [
+            {"range": rng, "values": copy.deepcopy(tabs[rng.split("!")[0].strip("'")].rows)}
+            for rng in ranges
+        ]}
     def worksheet(self, title):
         for tab in self.tabs:
             if tab.title == title: return tab
@@ -140,6 +158,46 @@ class OutputTests(unittest.TestCase):
     def test_future_dated_history_fails(self):
         self.sheet.add_worksheet('31-Oct-2026',100,10)
         with self.assertRaises(ValueError): self.publish()
+    def test_fifty_two_weeks_of_history_use_at_most_fifteen_reads(self):
+        self.batch = date(2026, 10, 24)
+        start = self.batch - timedelta(weeks=52)
+        for i in range(52):
+            self.publish(start + timedelta(weeks=i), (f"T{i}",))
+        self.sheet.reads.clear()
+        tabs = self.sheet.worksheets()
+        history = out.history_snapshot(self.sheet, tabs, self.batch)
+        self.assertEqual(len(history.tabs), 52 * 3)
+        rows, counts = out.filter_appearances(
+            history, self.batch, [["Ticker"], ["T0"], ["T51"], ["NEW"]],
+            {}, out.PREFIX, out.resume_complete)
+        self.assertEqual(rows, [["Ticker"], ["NEW"]])
+        self.assertEqual(counts["cooldown_suppressed_rows"], 2)
+        self.assertEqual(self.sheet.reads, ["list", "batched notes"] + ["batched values"] * 13)
+
+    def test_incomplete_batch_response_blocks_publication(self):
+        self.publish(date(2026, 10, 17))
+        before = snapshot(self.sheet)
+        with patch.object(self.sheet, "values_batch_get", return_value={"valueRanges": []}):
+            with self.assertRaisesRegex(ValueError, "response is incomplete"):
+                self.publish()
+        self.assertEqual(snapshot(self.sheet), before)
+
+    def test_only_transient_http_errors_retry_and_do_not_leak_response(self):
+        def error(status):
+            exc = ValueError("private response body")
+            exc.response = types.SimpleNamespace(status_code=status)
+            return exc
+        for status in (429, 503, 403):
+            with self.subTest(status=status), patch.object(out.time, "sleep") as sleep:
+                with patch.object(self.sheet, "worksheets", side_effect=[error(status), []]):
+                    if status == 403:
+                        with self.assertRaises(ValueError):
+                            out.read_retry(self.sheet.worksheets)
+                        sleep.assert_not_called()
+                    else:
+                        self.assertEqual(out.read_retry(self.sheet.worksheets), [])
+                        sleep.assert_called_once_with(2)
+
     def test_destination_exact_title_and_id(self):
         client = types.SimpleNamespace(open_by_key=lambda key: self.sheet)
         self.fake.service_account = lambda filename: client
