@@ -9,7 +9,7 @@ from screenerV3.completion import london_batch_date
 from screenerV3.data_freshness import POLICY, require_statement_current, DataFreshnessError
 from screenerV3.book_margin_calculations import annual_margin
 from screenerV3.revenue_net_cash_calculations import assess_revenue, net_cash
-from screenerV3.revenue_net_cash_output import open_destination, publish, resume_complete
+from screenerV3.revenue_net_cash_output import http_status, open_destination, publish, resume_complete
 
 CONFIG = {'version': 3, 'market_cap_to_latest_fy_revenue_max_inclusive': '0.10',
  'latest_fy_gross_margin_min_inclusive': '0.30', 'annual_revenue_positive': True,
@@ -139,7 +139,10 @@ def main():
     args=parser.parse_args()
     try: asyncio.run(run(args.service_account,args.spreadsheet_id))
     except Exception as error:
-        print('Revenue/net-cash screen failed: '+type(error).__name__,file=sys.stderr); return 1
+        status = http_status(error)
+        detail = f" (HTTP {status})" if status is not None else ""
+        print(f"Revenue/net-cash screen failed: {type(error).__name__}{detail}", file=sys.stderr)
+        return 1
     print('Private revenue/net-cash batch verified'); return 0
 if __name__=='__main__': raise SystemExit(main())
 

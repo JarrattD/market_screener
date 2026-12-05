@@ -13,11 +13,11 @@ def appearance_eligible_on(day):
     return date(day.year + 1, day.month, min(day.day, monthrange(day.year + 1, day.month)[1]))
 
 
-def filter_appearances(sheet, batch_date, rows, coverage, prefix, verify):
-    seen = set()
+def active_history_tabs(tabs, batch_date):
+    """Identify dated tabs still inside the cooldown, excluding this batch."""
     months = {name: i for i, name in enumerate(
         ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), 1)}
-    for tab in sheet.worksheets():
+    for tab in tabs:
         # Helpers, audit, coverage and inputs are not raw result appearances.
         match = re.fullmatch(r'(\d{1,2})-([A-Z][a-z]{2})-(\d{4})', tab.title)
         if match is None:
@@ -33,6 +33,12 @@ def filter_appearances(sheet, batch_date, rows, coverage, prefix, verify):
         # batches are separately checked by the publisher before any writes.
         if run_date == batch_date or batch_date >= appearance_eligible_on(run_date):
             continue
+        yield tab, run_date
+
+
+def filter_appearances(sheet, batch_date, rows, coverage, prefix, verify):
+    seen = set()
+    for tab, run_date in active_history_tabs(sheet.worksheets(), batch_date):
         note = tab.get_note('A1')
         if not note.startswith(prefix):
             # Manual tabs and unfinished staging writes are not completed runs.
