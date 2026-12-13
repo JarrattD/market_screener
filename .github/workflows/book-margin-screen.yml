@@ -27,6 +27,9 @@ permissions:
   contents: read
 jobs:
   test:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,6 +39,18 @@ jobs:
       - run: pip install aiohttp gspread==6.0.1
       - run: python -m unittest discover -s tests -p 'test_book_margin*.py' -v
       - run: python -m unittest discover -s tests -p 'test_completion.py' -v
+      - name: Smoke-test authenticated run metadata without running the screen
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          SCREENER_RUN_METADATA_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'PYCODE'
+          import os
+          from screenerV3.completion import london_batch_date
+          if not os.environ.get('SCREENER_RUN_METADATA_TOKEN'):
+              raise SystemExit('Missing workflow token for live metadata verification')
+          print('Authenticated GitHub run metadata verified for', london_batch_date(retry_metadata=True))
+          PYCODE
       - run: python -m unittest discover -s tests -p 'test_batch_date.py' -v
       - run: python -m unittest discover -s tests -p 'test_fmp_limits.py' -v
       - run: python -m unittest discover -s tests -p 'test_performance_workflows.py' -v
@@ -54,6 +69,9 @@ jobs:
       - name: Wait for this batch's scheduled Main/V2 success
         run: python scripts/wait_for_main_screen.py
   screen:
+    permissions:
+      contents: read
+      actions: read
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: [test, wait-for-main]
     runs-on: ubuntu-latest
@@ -77,6 +95,7 @@ jobs:
         run: sleep 61
       - name: Run separate ordinary-book and gross-margin screen
         env:
+          SCREENER_RUN_METADATA_TOKEN: ${{ github.token }}
           FMP_KEY: ${{ secrets.FMP_KEY }}
           SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
           BOOK_MARGIN_SHEET_ID: ${{ secrets.BOOK_MARGIN_SHEET_ID }}

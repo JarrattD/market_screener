@@ -7,7 +7,7 @@ import time
 from contextlib import contextmanager
 import sys
 from urllib.error import HTTPError, URLError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from datetime import datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -141,10 +141,18 @@ def screen_preflight(stage):
 
 def _read_run_metadata(repository, run_id, *, retry):
     url = f'https://api.github.com/repos/{repository}/actions/runs/{run_id}'
+    request = Request(url, headers={
+        'Accept': 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+    })
+    token = os.getenv('SCREENER_RUN_METADATA_TOKEN')
+    if token:
+        # Do not forward the workflow token if the server redirects this request.
+        request.add_unredirected_header('Authorization', f'Bearer {token}')
     delays = (2, 4) if retry else ()
     for attempt in range(len(delays) + 1):
         try:
-            with urlopen(url, timeout=30) as response:
+            with urlopen(request, timeout=30) as response:
                 return json.load(response)
         except HTTPError as exc:
             if not retry:
@@ -178,8 +186,8 @@ def london_batch_date(*, retry_metadata=False):
     if run_id or repository:
         if not run_id or not run_id.isdigit() or not repository or not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repository):
             raise ValueError('Invalid workflow run identity')
-        # Public repository GET only; no token or added credential scopes. The original
-        # creation date survives reruns after midnight; API failure deliberately blocks.
+        # Read the original run creation date, not the current time or attempt start.
+        # A failed or mismatched lookup must never select a different output tab.
         run = _read_run_metadata(repository, run_id, retry=retry_metadata)
         if str(run.get('id')) != run_id:
             raise ValueError('Workflow run identity mismatch')
