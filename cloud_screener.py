@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from screenerV3.transport_errors import FMPTransportError
 from pathlib import Path
 from screenerV3.completion import write_verified, resume_verified, publish_manifest, london_batch_date
 
@@ -42,7 +43,6 @@ async def main(sheet_factory=None, screener_factories=None, batch_date=None,
             failures.append(exc)
             # An exhausted FMP budget/credential is shared. Do not hammer the
             # provider with V2 after an explicit shared transport failure.
-            from screenerV3.utilities import FMPTransportError
             if isinstance(exc, FMPTransportError):
                 break
         if kind == 'alpha':
