@@ -168,6 +168,20 @@ class OrchestrationTests(unittest.TestCase):
         with patch.dict('os.environ', {'GITHUB_RUN_ID':'123','GITHUB_REPOSITORY':'owner/repo'}):
             with patch('screenerV3.completion.urlopen', return_value=io.StringIO('{"id":123,"created_at":"2026-10-17T08:00:00Z"}')):
                 self.assertEqual(london_batch_date(),D)
+    def test_actions_token_authenticates_the_single_original_run_lookup(self):
+        env = {'GITHUB_RUN_ID': '123', 'GITHUB_REPOSITORY': 'owner/repo',
+               'SCREENER_RUN_METADATA_TOKEN': 'test-token'}
+        payload = '{"id":123,"created_at":"2026-10-17T08:00:00Z"}'
+        with patch.dict('os.environ', env, clear=True), patch(
+                'screenerV3.completion.urlopen', return_value=io.StringIO(payload)) as get:
+            self.assertEqual(london_batch_date(), D)
+        get.assert_called_once()
+        request = get.call_args.args[0]
+        self.assertEqual(request.full_url, 'https://api.github.com/repos/owner/repo/actions/runs/123')
+        self.assertEqual(request.get_method(), 'GET')
+        self.assertEqual(request.get_header('Authorization'), 'Bearer test-token')
+        self.assertNotIn('Authorization', request.headers)
+
     def test_run_identity_lookup_failure_blocks(self):
         with patch.dict('os.environ', {'GITHUB_RUN_ID':'123','GITHUB_REPOSITORY':'owner/repo'}):
             with patch('screenerV3.completion.urlopen', side_effect=OSError('rate limit')):

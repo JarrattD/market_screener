@@ -507,14 +507,23 @@ class WorkflowOrderingTests(unittest.TestCase):
                 self.assertIn("'scripts/wait_for_main_screen.py'", source)
                 self.assertIn("'tests/test_screener_ordering.py'", source)
 
-    def test_schedules_and_grants_remain_unchanged(self):
-        for filename in ('screener.yml', 'book-margin-screen.yml', 'negative-ev-fcf-screen.yml'):
+    def test_schedules_and_job_scoped_read_only_grants(self):
+        for filename in ('screener.yml', 'book-margin-screen.yml', 'negative-ev-fcf-screen.yml',
+                         'revenue-net-cash-screen.yml'):
             source = (ROOT / '.github/workflows' / filename).read_text()
             self.assertRegex(source, r"cron: ['\"]0 18 \* \* 5['\"]")
             self.assertRegex(source, r'timezone: [\"]?Europe/London')
             self.assertNotIn('workflow_run:', source)
             self.assertNotIn('actions: write', source)
-            self.assertNotIn('actions: read', source)
+            header = source.split('jobs:', 1)[0]
+            self.assertNotIn('actions:', header)
+            granted = {name for name, block in self.jobs(source).items() if 'actions: read' in block}
+            expected = {'test-completion', 'run-screener'} if filename == 'screener.yml' else {'test', 'screen'}
+            self.assertEqual(granted, expected)
+            for name in granted:
+                block = self.jobs(source)[name]
+                self.assertIn('SCREENER_RUN_METADATA_TOKEN: ${{ github.token }}', block)
+                self.assertNotRegex(block, r'permissions:(?:.*\n)+?\s+\w+: write')
             self.assertNotIn('GITHUB_TOKEN', source)
             self.assertNotIn('GH_TOKEN', source)
         main = (ROOT / '.github/workflows/screener.yml').read_text()
