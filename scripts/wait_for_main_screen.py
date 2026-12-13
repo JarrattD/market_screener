@@ -254,6 +254,9 @@ class PublicGitHub:
             'X-GitHub-Api-Version': '2022-11-28',
             'Cache-Control': 'no-cache',
         })
+        token = os.getenv('SCREENER_RUN_METADATA_TOKEN')
+        if token:
+            request.add_unredirected_header('Authorization', f'Bearer {token}')
         try:
             with self.opener.open(request, timeout=min(30, self.deadline - self.clock())) as response:
                 self.next_request = max(self.next_request, self.clock() + self._server_delay(response.headers))
@@ -275,12 +278,60 @@ class PublicGitHub:
             raise GateError('Invalid GitHub metadata response') from None
 
 
+def verify_manual_parent(api, env, parent_id, *, clock=time.monotonic,
+                         sleep=time.sleep, timeout=TIMEOUT_SECONDS):
+    if not _positive_id(parent_id):
+        raise GateError('Invalid coordinated parent run ID')
+    deadline = clock() + timeout
+    child = None
+    latest_attempt = 0
+    while clock() < deadline:
+        delay = POLL_SECONDS
+        try:
+            if child is None:
+                child = api.get_json(ROOT + '/runs/' + env['GITHUB_RUN_ID'])
+                validate_child(child, env)
+            parent = api.get_json(ROOT + '/runs/' + parent_id)
+            if (str(parent.get('id')) != parent_id
+                    or parent.get('event') != 'workflow_dispatch'
+                    or normalized_path(parent.get('path')) != MAIN_WORKFLOW
+                    or parent.get('repository', {}).get('full_name') != REPOSITORY
+                    or parent.get('head_repository', {}).get('full_name') != REPOSITORY
+                    or parent.get('head_branch') != 'main'
+                    or parent.get('head_sha') != env['GITHUB_SHA']
+                    or not _positive_id(parent.get('run_attempt'))
+                    or run_batch_date(parent) != run_batch_date(child)):
+                raise GateError('Coordinated Main/V2 run does not match this workflow and batch')
+            attempt = int(parent['run_attempt'])
+            if attempt < latest_attempt:
+                raise GateError('Stale coordinated Main/V2 attempt metadata')
+            latest_attempt = attempt
+            jobs = api.get_json(ROOT + f'/runs/{parent_id}/attempts/{attempt}/jobs?per_page=100')
+            production = [job for job in _complete_rows(jobs, 'jobs') if job.get('name') == 'run-screener']
+            if len(production) == 1 and production[0].get('status') == 'completed':
+                _verify_main_jobs(jobs, parent)
+                print(f'Verified coordinated Main/V2 run {parent_id} attempt {attempt}.')
+                return
+            if parent.get('status') == 'completed':
+                raise GateError('Coordinated Main/V2 ended without verified production success')
+        except RetryableError as exc:
+            delay = max(delay, exc.retry_after_seconds)
+        remaining = deadline - clock()
+        if remaining > 0:
+            sleep(min(delay, remaining))
+    raise GateError('Timed out waiting for coordinated Main/V2; no child screening started')
+
+
 def main(env=None):
     env = os.environ if env is None else env
     try:
         _validate_context(env)
         if env['GITHUB_EVENT_NAME'] == 'workflow_dispatch':
-            print('Explicit standalone manual recovery: no schedule dependency or additional run is created.')
+            parent_id = env.get('COORDINATED_PARENT_RUN_ID')
+            if parent_id:
+                verify_manual_parent(PublicGitHub(), env, parent_id)
+            else:
+                print('Explicit standalone manual recovery: no schedule dependency or additional run is created.')
             return 0
         api = PublicGitHub()
         # Initial identity fetch follows the same finite retry/reset policy.

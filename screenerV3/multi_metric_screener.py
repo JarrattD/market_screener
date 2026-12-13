@@ -1,9 +1,11 @@
 from dotenv import load_dotenv
 import pandas as pd
 from .sheet import Sheet
-from .utilities import Handler
+from .utilities import Handler, FMPTransportError
+from .scan_coverage import ScanCoverage
 import aiohttp
 import os
+from math import isfinite
 
 load_dotenv()
 
@@ -17,6 +19,7 @@ class MultiMetricScreener:
         self.hist_fstr_arr = self.__format_request_str(300)
         self.key = os.environ['FMP_KEY']
         self.results = {}
+        self.empty_evidence = None
         self.floats = None
            
     def __get_ticker_count(self) -> int:
@@ -98,32 +101,43 @@ class MultiMetricScreener:
         issues = []
         requests_sent = 2
         starting_stocks = self.__get_ticker_count()
-        self.floats = await self.handler.get_floats()
-        requests_sent +=1
+        self.empty_evidence = None
+        coverage = ScanCoverage(
+            (symbol for symbols in self.tickers.values() for symbol in symbols),
+            source_inventory_known=getattr(self.handler, 'nonempty_source_inventory', False))
         print(f"Screening {starting_stocks} stocks...")
         async with aiohttp.ClientSession() as session:
             async for string, res in self.handler.map_requests(
                     session, self.handler.get_profile, self.profile_fstr_arr):
                 requests_sent += 1
-                if res is None:
-                    continue
+                if not isinstance(res, list):
+                    raise FMPTransportError('invalid_profile_batch_shape')
                 for profile in res:
+                    symbol = coverage.profile(profile)
+                    if symbol is None:
+                        continue
                     try:
-                        if int(profile['mktCap']) <= 0:
-                            issues.append(profile['symbol'])
+                        cap = profile['mktCap']
+                        country = profile['country']
+                        industry = profile['industry']
+                        if not isinstance(cap, (int, float)) or isinstance(cap, bool):
+                            # Legacy FMP market cap is a JSON number; malformed
+                            # values cannot establish that a company failed a rule.
                             continue
-                        if profile['country'] in blacklist:
-                            issues.append(profile['symbol'])
+                        if not isinstance(country, str) or not isinstance(industry, str):
                             continue
-                    
-                    
-                        if profile['industry'][:5] == "Banks" or profile['industry'][:9] == "Insurance" or profile["industry"][:9] == "Financial" or profile['industry'][:10] == "Investment" or profile['industry'] == "Asset Management":
-                            issues.append(profile['symbol'])
+                        if 'companyName' not in profile or 'exchange' not in profile:
                             continue
-    
-                        div = float(profile.get("lastDiv", 0))
-                    except (IndexError, ValueError, TypeError):
-                        issues.append(profile['symbol'])
+                        div = float(profile.get('lastDiv', 0))
+                        if not all(map(isfinite, (cap, div))):
+                            continue
+                    except (KeyError, ValueError, TypeError, OverflowError):
+                        continue
+                    coverage.usable_profiles.add(symbol)
+                    if (int(cap) <= 0 or country in blacklist
+                            or industry.startswith(('Banks', 'Insurance', 'Financial', 'Investment'))
+                            or industry == 'Asset Management'):
+                        issues.append(symbol)
                         continue
 
                     stk_res[profile['symbol']] = {
@@ -135,9 +149,10 @@ class MultiMetricScreener:
                     }
 
             # get all balance sheet
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase I complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
             issues = []
+            coverage.begin('balance sheet', stk_res)
             async for k, bs in self.handler.map_requests(
                     session, self.handler.get_balance_sheet, stk_res):
                 v = stk_res[k]
@@ -146,8 +161,9 @@ class MultiMetricScreener:
                     current_assets = int(bs[0]["totalCurrentAssets"])
                     total_liabilities = int(bs[0]["totalLiabilities"])
                     ncav = current_assets - total_liabilities
-                    ratio = round(v["Market Cap"] / ncav, 1)
                     net_debt = int(bs[0]["netDebt"])
+                    coverage.usable('balance sheet', k)
+                    ratio = round(v["Market Cap"] / ncav, 1)
                     v["Net Debt"] = net_debt
                     v["NCAV Ratio"] = 1
                     if ratio > 0 and ratio < 2.5:
@@ -161,9 +177,14 @@ class MultiMetricScreener:
             for i in issues:
                 stk_res.pop(i)
             
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase II complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
             issues = []
+            if stk_res:
+                self.floats = await self.handler.get_floats()
+                if not isinstance(self.floats, list) or not self.floats:
+                    raise FMPTransportError('empty_or_invalid_shares_float')
+            coverage.begin('cash flow and key metrics', stk_res)
             async for k, (km, cf) in self.handler.map_requests(
                     session, self.handler.get_fundamentals, stk_res):
                 v = stk_res[k]
@@ -172,11 +193,17 @@ class MultiMetricScreener:
                     free_float = self.__find_float_from_ticker(k)
                     y_0_ttm = km[0]['freeCashFlowPerShareTTM'] * free_float
                     rest = [i['freeCashFlow'] for i in cf]
+                    cash = cf[0]['cashAtEndOfPeriod']
+                    ev = km[0]['enterpriseValueTTM']
+                    tangible = km[0]['tangibleAssetValueTTM']
+                    if not all(map(isfinite, (*rest, cash, ev, tangible, y_0_ttm))):
+                        raise ValueError('unusable fundamentals')
+                    coverage.usable('cash flow and key metrics', k)
                     total = y_0_ttm + sum(rest)
                     five_year_fcf_average = total / 5 
                     pfcfRatio = v["Market Cap"]/five_year_fcf_average
                     v['5Y average'] = five_year_fcf_average
-                    v["Cash & Equivalents"]= cf[0]["cashAtEndOfPeriod"]
+                    v["Cash & Equivalents"] = cash
                     
                     v["P/aFCF Ratio"] = round(pfcfRatio, 1)
                     if pfcfRatio > 0 and pfcfRatio < 10:
@@ -189,7 +216,6 @@ class MultiMetricScreener:
                     if negCashflow > 2:
                         issues.append(k)
                         continue
-                    ev = km[0]["enterpriseValueTTM"]
                     v["EV"] = round(ev)
                     evFCF = ev/five_year_fcf_average
                     v["EV/aFCF"] = 100
@@ -197,7 +223,7 @@ class MultiMetricScreener:
                         v["isAdded"] = True
                         v["EV/aFCF"] = round(evFCF, 1)
                     
-                    pTBV = v["Market Cap"]/km[0]['tangibleAssetValueTTM']
+                    pTBV = v["Market Cap"]/tangible
                     v["P/TBV Ratio"] = round(pTBV)
                     
                     if pTBV > 0 and pTBV < 1:
@@ -210,9 +236,10 @@ class MultiMetricScreener:
             for i in issues:
                 stk_res.pop(i)
             
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase III complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
             issues = []
+            coverage.begin('price history', stk_res)
             async for k, hist in self.handler.map_requests(
                     session, self.handler.get_historical, stk_res):
                 v = stk_res[k]
@@ -223,6 +250,7 @@ class MultiMetricScreener:
                     v['5Y Price Metric'] = round(five_year_price_metric)
                     v['Current Price'] = round(hist['historical'][0]['close'], 2)
                     v['5Y Max'] = five_year_max
+                    coverage.usable('price history', k)
                 except:
                     issues.append(k)
                     continue
@@ -230,7 +258,7 @@ class MultiMetricScreener:
             for i in issues:
                 stk_res.pop(i)
             
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase IV complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
             issues = []
             for k, v in stk_res.items():
@@ -241,13 +269,15 @@ class MultiMetricScreener:
                 except:
                     issues.append(k)
             
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase IV complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
             for i in issues:
                 stk_res.pop(i)
             
             self.results = self.__clean_results(stk_res)
             self.__sort_results()
+            coverage.note(len(self.results))
+            self.empty_evidence = coverage.evidence() if not self.results and coverage.verified_empty() else None
             return stk_res
         
     def create_xlsx(self, file_path:str) -> None:

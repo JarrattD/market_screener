@@ -1,9 +1,16 @@
 name: Low Revenue Multiple and Net Cash Screen
+run-name: ${{ inputs.parent_run_id && format('Coordinated screener from run {0}', inputs.parent_run_id) || github.workflow }}
+
 on:
   schedule:
     - cron: '0 18 * * 5'
       timezone: Europe/London
   workflow_dispatch:
+    inputs:
+      parent_run_id:
+        description: "Coordinated parent run ID (leave blank for standalone recovery)"
+        required: false
+        type: string
   pull_request:
     branches: [main]
     paths:
@@ -61,6 +68,9 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_screener_ordering.py' -v
   # Do not acquire production-screener here: Main/V2 must be able to run first.
   wait-for-main:
+    permissions:
+      contents: read
+      actions: read
     if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     needs: test
     runs-on: ubuntu-latest
@@ -71,6 +81,9 @@ jobs:
         with:
           python-version: '3.11'
       - name: Wait for this batch's scheduled Main/V2 success
+        env:
+          SCREENER_RUN_METADATA_TOKEN: ${{ github.token }}
+          COORDINATED_PARENT_RUN_ID: ${{ inputs.parent_run_id }}
         run: python scripts/wait_for_main_screen.py
   screen:
     permissions:

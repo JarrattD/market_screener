@@ -22,7 +22,11 @@ class WorkflowBudgetTests(unittest.TestCase):
                 self.assertIn("FMP_REQUESTS_PER_MINUTE: '1800'", text)
                 self.assertIn("FMP_CONCURRENCY: '30'", text)
                 self.assertLess(text.index('run: sleep 61'), text.index(command))
-                self.assertIn("github.event_name != 'pull_request'", text)
+                if name == 'screener.yml':
+                    self.assertIn("github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'", text)
+                    self.assertIn("github.event.issue.author_association == 'OWNER'", text)
+                else:
+                    self.assertIn("github.event_name != 'pull_request'", text)
                 self.assertIn('test_fmp_limits.py', text)
 
 

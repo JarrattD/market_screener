@@ -514,11 +514,19 @@ class WorkflowOrderingTests(unittest.TestCase):
             self.assertRegex(source, r"cron: ['\"]0 18 \* \* 5['\"]")
             self.assertRegex(source, r'timezone: [\"]?Europe/London')
             self.assertNotIn('workflow_run:', source)
-            self.assertNotIn('actions: write', source)
+            writer_jobs = [name for name, block in self.jobs(source).items() if 'actions: write' in block]
+            expected_writers = ['run-other-screens'] if filename == 'screener.yml' else []
+            self.assertEqual(writer_jobs, expected_writers)
+            if writer_jobs:
+                writer = self.jobs(source)[writer_jobs[0]]
+                self.assertIn("github.event_name == 'workflow_dispatch'", writer)
+                self.assertIn("github.ref == 'refs/heads/main'", writer)
+                self.assertNotIn('secrets.', writer)
+                self.assertNotIn('production-screener', writer)
             header = source.split('jobs:', 1)[0]
             self.assertNotIn('actions:', header)
             granted = {name for name, block in self.jobs(source).items() if 'actions: read' in block}
-            expected = {'test-completion', 'run-screener'} if filename == 'screener.yml' else {'test', 'screen'}
+            expected = {'test-completion', 'run-screener'} if filename == 'screener.yml' else {'test', 'screen', 'wait-for-main'}
             self.assertEqual(granted, expected)
             for name in granted:
                 block = self.jobs(source)[name]

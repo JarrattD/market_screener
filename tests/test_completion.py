@@ -27,6 +27,20 @@ class File:
     def worksheets(self): return self.tabs
     def add_worksheet(self, **kw):
         w = Worksheet(kw['title'], self.fail); self.tabs.append(w); return w
+    def batch_update(self, body):
+        add, update = body['requests']
+        props = add['addSheet']['properties']
+        cells = update['updateCells']
+        w = self.add_worksheet(title=props['title'],
+                               **({'index': props['index']} if 'index' in props else {}))
+        w.id = props['sheetId']
+        if w.id != cells['start']['sheetId']:
+            raise AssertionError('Mismatched destination IDs')
+        w.update(values=[[next(iter(cell['userEnteredValue'].values()))
+                          for cell in row['values']] for row in cells['rows']])
+        w.update_note('A1', cells['rows'][0]['values'][0]['note'])
+
+
 class Sheet:
     def __init__(self, **kw): self.file = File(**kw)
 class CompletionTests(unittest.TestCase):
@@ -44,6 +58,29 @@ class CompletionTests(unittest.TestCase):
         s=Sheet()
         with self.assertRaises(ValueError): write_verified(s,'alpha',{},D)
         self.assertEqual(s.file.tabs,[])
+    def test_verified_empty_is_atomic_and_requires_attested_note(self):
+        s=Sheet()
+        receipt=write_verified(s,'alpha',{},D,empty_evidence={'policy':'usable-inputs-v1',
+            'profiles':[1,1],'stages':{'cash flow':[1,1]}})
+        self.assertEqual(0, receipt['row_count'])
+        self.assertIs(receipt['verified_empty'], True)
+        self.assertEqual(resume_verified(s,'alpha',D), receipt)
+        w=s.file.tabs[0]
+        w.note=w.note.replace(',"verified_empty":true','')
+        with self.assertRaises(ValueError):
+            resume_verified(s,'alpha',D)
+
+    def test_lost_atomic_response_reconciles_only_exact_transaction(self):
+        s=Sheet()
+        apply=s.file.batch_update
+        def lost(body):
+            apply(body)
+            raise TimeoutError('lost reply')
+        s.file.batch_update=lost
+        receipt=write_verified(s,'alpha',DATA,D)
+        self.assertEqual(resume_verified(s,'alpha',D),receipt)
+        self.assertEqual(len(s.file.tabs),1)
+
     def test_both_receipts_required(self):
         a=write_verified(Sheet(),'alpha',DATA,D)
         with tempfile.TemporaryDirectory() as td:
@@ -163,7 +200,7 @@ class OrchestrationTests(unittest.TestCase):
         def forbidden(): self.fail('Handler must not be invoked')
         with tempfile.TemporaryDirectory() as td:
             with self.assertRaises(ValueError):
-                asyncio.run(main(sheet_factory=lambda name:s,screener_factories={'alpha':forbidden,'beta':forbidden},batch_date=D,manifest_path=Path(td)/'m.json'))
+                asyncio.run(main(sheet_factory=lambda name:s,screener_factories={'alpha':forbidden,'beta':forbidden},batch_date=D,manifest_path=Path(td)/'m.json',pause=lambda _: asyncio.sleep(0)))
     def test_rerun_date_uses_original_workflow_creation(self):
         with patch.dict('os.environ', {'GITHUB_RUN_ID':'123','GITHUB_REPOSITORY':'owner/repo'}):
             with patch('screenerV3.completion.urlopen', return_value=io.StringIO('{"id":123,"created_at":"2026-10-17T08:00:00Z"}')):

@@ -13,6 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from screenerV3.tab_order import output_tab_options
 from screenerV3.batch_date import run_batch_date
+from screenerV3.scan_coverage import valid_empty_evidence
 
 HEADERS = {
     'alpha': ['Ticker', 'Company Name', 'FV Upside', '5Y Price Metric', ' ', 'NCAV Ratio', 'EV/aFCF', 'Payback Rating', 'Average Yield', 'HQ Country'],
@@ -65,14 +66,71 @@ def resume_verified(sheet, kind, batch_date):
     actual = worksheet.get_all_values(value_render_option='UNFORMATTED_VALUE')
     # Explicit render option required for numeric hash stability.
     width = len(HEADERS[kind])
-    if (not actual or actual[0] != HEADERS[kind] or len(actual) < 2
+    if (not actual or actual[0] != HEADERS[kind] or (len(actual) == 1 and (receipt.get('verified_empty') is not True
+                or not valid_empty_evidence(receipt.get('empty_evidence'))))
             or len(actual)-1 != receipt.get('row_count')
             or digest(canonical(actual, width)) != receipt.get('content_sha256')):
         raise ValueError('Private checkpoint read-back mismatch')
     return receipt
 
-def write_verified(sheet, kind, results, batch_date):
-    if not results:
+def _receipt(sheet, kind, batch_date, sheet_id, expected, empty_evidence):
+    width = len(expected[0])
+    row_count = len(expected) - 1
+    receipt = {'kind': kind, 'batch_id': batch_date.isoformat(), 'spreadsheet_id': sheet.file.id,
+               'tab_id': sheet_id, 'tab_title': tab_title(batch_date), 'row_count': row_count,
+               'content_sha256': digest(canonical(expected, width)),
+               'verified_at': datetime.now(timezone.utc).isoformat(),
+               'origin_run_id': os.getenv('GITHUB_RUN_ID'), 'origin_run_attempt': os.getenv('GITHUB_RUN_ATTEMPT')}
+    if empty_evidence and not row_count:
+        receipt['verified_empty'] = True
+        receipt['empty_evidence'] = empty_evidence
+    return receipt
+
+
+def _atomic_output(sheet, kind, batch_date, expected, empty_evidence):
+    """Create the tab, cells and note in one Sheets batch (all or nothing)."""
+    import secrets
+    file = sheet.file
+    used = {w.id for w in file.worksheets()}
+    sheet_id = secrets.randbelow(2**30 - 1) + 1
+    while sheet_id in used:
+        sheet_id = secrets.randbelow(2**30 - 1) + 1
+    receipt = _receipt(sheet, kind, batch_date, sheet_id, expected, empty_evidence)
+    note = RECEIPT_PREFIX + json.dumps(receipt, separators=(',', ':'))
+    def cell(value):
+        if isinstance(value, bool):
+            return {'userEnteredValue': {'boolValue': value}}
+        if isinstance(value, (int, float)):
+            return {'userEnteredValue': {'numberValue': value}}
+        return {'userEnteredValue': {'stringValue': value}}
+    rows = [{'values': [cell(value) for value in row]} for row in expected]
+    rows[0]['values'][0]['note'] = note
+    request = {'requests': [
+        {'addSheet': {'properties': {
+            'sheetId': sheet_id, 'title': receipt['tab_title'],
+            'gridProperties': {'rowCount': max(100, len(expected)), 'columnCount': len(expected[0])},
+            **output_tab_options(file, kind),
+        }}},
+        {'updateCells': {'start': {'sheetId': sheet_id, 'rowIndex': 0, 'columnIndex': 0},
+                         'rows': rows, 'fields': 'userEnteredValue,note'}},
+    ]}
+    try:
+        file.batch_update(request)
+    except Exception:
+        # A response can be lost after Sheets commits the atomic write.
+        # Reconcile only our exact receipt; never overwrite or repeat an uncertain write.
+        existing = resume_verified(sheet, kind, batch_date)
+        if existing and existing.get('tab_id') == sheet_id and existing.get('content_sha256') == receipt['content_sha256']:
+            return existing
+        raise
+    checked = resume_verified(sheet, kind, batch_date)
+    if checked != receipt:
+        raise ValueError(f'{kind}: private receipt differs from intended output')
+    return checked
+
+
+def write_verified(sheet, kind, results, batch_date, *, empty_evidence=None):
+    if not results and not valid_empty_evidence(empty_evidence):
         raise ValueError('Empty screener result requires investigation; no ready manifest emitted')
     expected = matrix(kind, results)
     existing = resume_verified(sheet, kind, batch_date)
@@ -81,21 +139,7 @@ def write_verified(sheet, kind, results, batch_date):
         if existing['content_sha256'] != digest(canonical(expected, width)):
             raise ValueError('Existing verified output differs; refusing overwrite')
         return existing
-    title = tab_title(batch_date)
-    worksheet = sheet.file.add_worksheet(title=title, rows=max(100, len(expected)), cols=width,
-                                         **output_tab_options(sheet.file, kind))
-    worksheet.update(range_name=f'A1:{chr(64+width)}{len(expected)}', values=expected, value_input_option='RAW')
-    actual = worksheet.get_all_values(value_render_option='UNFORMATTED_VALUE')
-    if canonical(actual, width) != canonical(expected, width):
-        raise ValueError(f'{kind}: read-back differs from intended output')
-    receipt = {'kind': kind, 'batch_id': batch_date.isoformat(), 'spreadsheet_id': sheet.file.id,
-               'tab_id': worksheet.id, 'tab_title': title, 'row_count': len(expected)-1,
-               'content_sha256': digest(canonical(actual, width)),
-               'verified_at': datetime.now(timezone.utc).isoformat(),
-               'origin_run_id': os.getenv('GITHUB_RUN_ID'), 'origin_run_attempt': os.getenv('GITHUB_RUN_ATTEMPT')}
-    # Only a newly created tab is annotated. Existing notes/formatting are never overwritten.
-    worksheet.update_note('A1', RECEIPT_PREFIX + json.dumps(receipt, separators=(',', ':')))
-    return resume_verified(sheet, kind, batch_date)
+    return _atomic_output(sheet, kind, batch_date, expected, empty_evidence)
 
 def publish_manifest(receipts, batch_date, path='research_completion.json'):
     if len(receipts) != 2 or {x['kind'] for x in receipts} != {'alpha', 'beta'}:

@@ -88,8 +88,13 @@ class Handler:
         - `dict`: A dictionary containing processed tickers.
         """
         t = self.__read_json_file(path)
+        if not isinstance(t, dict) or not t or not all(
+                isinstance(v, list) and all(isinstance(x, str) and x for x in v) for v in t.values()
+        ) or not any(t.values()):
+            raise ValueError("Screener source universe is missing or malformed")
+        self.nonempty_source_inventory = True
         ret = {}
-        previously_seen = sheet_client.get_all_previously_seen_tickers()
+        previously_seen = set(sheet_client.get_all_previously_seen_tickers())
         removed = 0
         for k, v in t.items():
             init = len(v)
