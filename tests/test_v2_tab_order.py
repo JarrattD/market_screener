@@ -103,7 +103,6 @@ class TabOrderTests(unittest.TestCase):
                 self.history(File([Tab(title)]))
 
     def test_history_read_retry_returns_the_complete_history(self):
-        import screenerV3.sheet as sheet_module
         class APIError(Exception):
             def __init__(self, status):
                 self.response = types.SimpleNamespace(status_code=status)
@@ -117,7 +116,7 @@ class TabOrderTests(unittest.TestCase):
             return good(range_name)
         second.get_values = transient
         fake = types.SimpleNamespace(exceptions=types.SimpleNamespace(APIError=APIError))
-        with patch.object(sheet_module, 'gspread', fake), patch.object(sheet_module, 'sleep'):
+        with patch.dict(self.Sheet.get_all_previously_seen_tickers.__globals__, {"gspread": fake, "sleep": lambda _: None}):
             self.assertEqual(self.history(File([first, second])),
                              ['17-Oct-2026-ticker', '10-Oct-2026-ticker'])
             self.assertEqual(len(calls), 2)
