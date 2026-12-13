@@ -35,6 +35,20 @@ class File:
         return tab
 
 
+    def batch_update(self, body):
+        add, update = body['requests']
+        props = add['addSheet']['properties']
+        cells = update['updateCells']
+        w = self.add_worksheet(title=props['title'],
+                               **({'index': props['index']} if 'index' in props else {}))
+        w.id = props['sheetId']
+        if w.id != cells['start']['sheetId']:
+            raise AssertionError('Mismatched destination IDs')
+        w.update(values=[[next(iter(cell['userEnteredValue'].values()))
+                          for cell in row['values']] for row in cells['rows']])
+        w.update_note('A1', cells['rows'][0]['values'][0]['note'])
+
+
 class TabOrderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -87,6 +101,28 @@ class TabOrderTests(unittest.TestCase):
         for title in ['unknown', 'V2 Ranked archive', '31-Feb-2026', '1-Foo-2026', '25-Oct-2026']:
             with self.subTest(title=title), self.assertRaises(ValueError):
                 self.history(File([Tab(title)]))
+
+    def test_history_read_retry_returns_the_complete_history(self):
+        class APIError(Exception):
+            def __init__(self, status):
+                self.response = types.SimpleNamespace(status_code=status)
+        first, second = Tab('17-Oct-2026'), Tab('10-Oct-2026')
+        good = second.get_values
+        calls = []
+        def transient(range_name):
+            calls.append(range_name)
+            if len(calls) == 1:
+                raise APIError(503)
+            return good(range_name)
+        second.get_values = transient
+        fake = types.SimpleNamespace(exceptions=types.SimpleNamespace(APIError=APIError))
+        with patch.dict(self.Sheet.get_all_previously_seen_tickers.__globals__, {"gspread": fake, "sleep": lambda _: None}):
+            self.assertEqual(self.history(File([first, second])),
+                             ['17-Oct-2026-ticker', '10-Oct-2026-ticker'])
+            self.assertEqual(len(calls), 2)
+            second.get_values = lambda _: (_ for _ in ()).throw(APIError(403))
+            with self.assertRaises(APIError):
+                self.history(File([first, second]))
 
     def test_other_workbooks_unchanged(self):
         tabs = [Tab('V2 Ranked')] + [Tab(str(i)) for i in range(55)]

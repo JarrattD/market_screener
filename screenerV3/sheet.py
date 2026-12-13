@@ -106,17 +106,20 @@ class Sheet:
         Main and V2: tickers still within their 12-calendar-month appearance cooldown.
         Other workbooks: retain the original first-52-tab history window.
         '''
-        seen = []
-        sheets = []
         sheets = history_worksheets(self.file, self.get_all_worksheets())
-        try:
-            for sheet in sheets:
-                seen.append(sheet.get_values("A2:A1000"))
-        except:
-            print("Google Sheets API limit exceeded. Waiting 30 seconds before trying again.")
-            sleep(31)
-            self.get_all_previously_seen_tickers()
-        
+        seen = []
+        for sheet in sheets:
+            for delay in (5, 15, 31, None):
+                try:
+                    seen.append(sheet.get_values("A2:A1000"))
+                    break
+                except gspread.exceptions.APIError as exc:
+                    status = getattr(exc.response, "status_code", None)
+                    if status not in (429, 500, 502, 503, 504) or delay is None:
+                        raise
+                    print(f"Sheets history read delayed (HTTP {status}); retrying tab in {delay}s.")
+                    sleep(delay)
+
         return [i[0] for sub in seen for i in sub if i] 
 
 

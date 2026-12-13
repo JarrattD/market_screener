@@ -7,6 +7,7 @@ on:
   schedule:
     - cron: '0 18 * * 5'
       timezone: "Europe/London"
+  workflow_dispatch:
   issues:
       types:
         - opened
@@ -47,13 +48,17 @@ jobs:
       - run: python -m unittest discover -s tests -p 'test_performance_workflows.py' -v
       - run: python -m unittest discover -s tests -p 'test_screener_ordering.py' -v
       - run: python -m unittest discover -s tests -p 'test_main_v2_transport.py' -v
+      - run: python -m unittest discover -s tests -p 'test_five_screen_batch.py' -v
 
   run-screener:
     permissions:
       contents: read
       actions: read
     # PRs must never run production screeners or write to Google Sheets.
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'issues' && github.event.issue.author_association == 'OWNER'))
     needs: test-completion
     env:
       FMP_REQUESTS_PER_MINUTE: '1800'
@@ -109,4 +114,17 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-
+  run-other-screens:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: test-completion
+    permissions:
+      contents: read
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v3
+      - name: Run Negative EV, Revenue & Net Cash, and Book Margin
+        env:
+          SCREENER_DISPATCH_TOKEN: ${{ github.token }}
+        run: python3 scripts/dispatch_other_screens.py

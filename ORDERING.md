@@ -137,3 +137,23 @@ Official references checked 2026-10-24:
 [runner billing](https://docs.github.com/en/actions/concepts/billing-and-usage), and
 [job limits](https://docs.github.com/en/actions/reference/limits).
 
+
+## Run all five on demand
+
+Use **Actions → Cloud Screener → Run workflow** on `main` once. The workflow
+opens the three dependent runs and links to their GitHub status. The dependent
+runs verify Main/V2 success for that exact run, commit and London batch before
+scanning. The production queue and Friday schedule are unchanged. Allow enough
+time for GitHub to launch all the workflows before London midnight. Opening a
+legacy trigger issue still runs Main/V2 only; the three separate Run workflow
+buttons remain available for an isolated recovery.
+
+For a genuine zero under the input coverage checks, Main/V2 write their exact
+headers and a private receipt with zero rows and documented coverage. A
+transport failure or an empty result with insufficient evidence does not create
+a completed sheet. A recoverable Main-only failure no longer hides whether V2
+can finish; the pair and dependent runs still require both verified outputs.
+
+On a failed batch, inspect the linked job before retrying. Use the existing
+run's failed-job retry for a transient failure, not a second same-date batch.
+Completed prior outputs are never overwritten or assigned to a different run.

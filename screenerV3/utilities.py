@@ -6,22 +6,12 @@ from dotenv import load_dotenv
 import os
 import json
 import pandas as pd
+from .transport_errors import FMPTransportError
 from .fmp_limits import get_request_limiter, retry_delay, configured_concurrency
 if TYPE_CHECKING:
     from .sheet import Sheet
 
 load_dotenv()
-
-class FMPTransportError(RuntimeError):
-    """Sanitized transport failure; never includes a URL, key, or response body."""
-
-    def __init__(self, reason, status=None):
-        self.reason, self.status = reason, status
-        # A numeric status is safe diagnostic context; never log response bodies
-        # or URLs (which can contain the API key).
-        status_text = f" (HTTP {status})" if type(status) is int and 100 <= status <= 599 else ""
-        super().__init__(reason + status_text)
-
 
 class Handler:
     def __init__(self, *, workers: int | None = None, limiter=None, retries: int = 3) -> None:
@@ -88,8 +78,13 @@ class Handler:
         - `dict`: A dictionary containing processed tickers.
         """
         t = self.__read_json_file(path)
+        if not isinstance(t, dict) or not t or not all(
+                isinstance(v, list) and all(isinstance(x, str) and x for x in v) for v in t.values()
+        ) or not any(t.values()):
+            raise ValueError("Screener source universe is missing or malformed")
+        self.nonempty_source_inventory = True
         ret = {}
-        previously_seen = sheet_client.get_all_previously_seen_tickers()
+        previously_seen = set(sheet_client.get_all_previously_seen_tickers())
         removed = 0
         for k, v in t.items():
             init = len(v)

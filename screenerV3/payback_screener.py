@@ -1,9 +1,11 @@
 from dotenv import load_dotenv
 from .sheet import Sheet
-from .utilities import Handler
+from .utilities import Handler, FMPTransportError
+from .scan_coverage import ScanCoverage
 import pandas as pd
 import aiohttp
 import os
+from math import isfinite
 
 load_dotenv()
 
@@ -17,6 +19,7 @@ class PaybackScreener:
         self.hist_fstr_arr = self.__format_request_str(300)
         self.key = os.environ['FMP_KEY']
         self.results = {}
+        self.empty_evidence = None
         self.floats = None
  
     def __get_ticker_count(self) -> int:
@@ -34,23 +37,22 @@ class PaybackScreener:
         """
         negative_payback_rating = []
         for k, v in self.results.items():
-            for k, v in self.results.items():
-                cash_equivalents = v.get("Cash & Equivalents", 0)
-                earnings_average = v.get("5Y average", 0)
-                market_cap = v.get("Market Capitalization", 0)
-                if cash_equivalents > market_cap:
-                    v["Payback Rating"] = 0.5
-                elif market_cap <= (cash_equivalents + earnings_average):
-                    v["Payback Rating"] = 1
-                elif market_cap <= (cash_equivalents + (earnings_average * 2)):
-                    v["Payback Rating"] = 2
-                elif market_cap <= (cash_equivalents + (earnings_average * 3)):
-                    v["Payback Rating"] = 3
-                else:
-                    negative_payback_rating.append(k)
+            cash_equivalents = v.get("Cash & Equivalents", 0)
+            earnings_average = v.get("5Y average", 0)
+            market_cap = v.get("Market Capitalization", 0)
+            if cash_equivalents > market_cap:
+                v["Payback Rating"] = 0.5
+            elif market_cap <= (cash_equivalents + earnings_average):
+                v["Payback Rating"] = 1
+            elif market_cap <= (cash_equivalents + (earnings_average * 2)):
+                v["Payback Rating"] = 2
+            elif market_cap <= (cash_equivalents + (earnings_average * 3)):
+                v["Payback Rating"] = 3
+            else:
+                negative_payback_rating.append(k)
 
-            for i in negative_payback_rating:
-                self.results.pop(i)
+        for i in negative_payback_rating:
+            self.results.pop(i)
         print(f"{len(negative_payback_rating)} tickers removed for negative payback rating.") if debug else None
 
     def __format_request_str(self, limit:int=300) -> str:
@@ -102,29 +104,43 @@ class PaybackScreener:
         issues = []
         requests_sent = 0
         starting_stocks = self.__get_ticker_count()
+        self.empty_evidence = None
+        coverage = ScanCoverage(
+            (symbol for symbols in self.tickers.values() for symbol in symbols),
+            source_inventory_known=getattr(self.handler, 'nonempty_source_inventory', False))
         print(f"Screening {starting_stocks} stocks...")
         async with aiohttp.ClientSession() as session: 
             async for string, res in self.handler.map_requests(
                     session, self.handler.get_profile, self.profile_fstr_arr):
                 requests_sent += 1
-                if res is None:
-                    continue
+                if not isinstance(res, list):
+                    raise FMPTransportError('invalid_profile_batch_shape')
                 for profile in res:
-                    if int(profile['mktCap']) <= 0:
-                        issues.append(profile['symbol'])
+                    symbol = coverage.profile(profile)
+                    if symbol is None:
                         continue
-                    if profile['country'] in blacklist:
-                        issues.append(profile['symbol'])
-                        continue
-                    
                     try:
-                        if profile['industry'][:5] == "Banks" or profile['industry'][:9] == "Insurance" or profile["industry"][:9] == "Financial" or profile['industry'][:10] == "Investment" or profile['industry'] == "Asset Management":
-                            issues.append(profile['symbol'])
+                        cap = profile['mktCap']
+                        country = profile['country']
+                        industry = profile['industry']
+                        if not isinstance(cap, (int, float)) or isinstance(cap, bool):
+                            # Legacy FMP market cap is a JSON number; malformed
+                            # values cannot establish that a company failed a rule.
                             continue
-    
-                        div = float(profile.get("lastDiv", 0))
-                    except (IndexError, ValueError, TypeError):
-                        issues.append(profile['symbol'])
+                        if not isinstance(country, str) or not isinstance(industry, str):
+                            continue
+                        if 'companyName' not in profile or 'exchange' not in profile:
+                            continue
+                        div = float(profile.get('lastDiv', 0))
+                        if not all(map(isfinite, (cap, div))):
+                            continue
+                    except (KeyError, ValueError, TypeError, OverflowError):
+                        continue
+                    coverage.usable_profiles.add(symbol)
+                    if (int(cap) <= 0 or country in blacklist
+                            or industry.startswith(('Banks', 'Insurance', 'Financial', 'Investment'))
+                            or industry == 'Asset Management'):
+                        issues.append(symbol)
                         continue
 
                     stk_res[profile['symbol']] = {
@@ -137,21 +153,27 @@ class PaybackScreener:
                     }
 
             # get all cashflow
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase I complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
             issues = []
+            coverage.begin('cash flow', stk_res)
             async for k, cf in self.handler.map_requests(
                     session, self.handler.get_cashflow, stk_res):
                 v = stk_res[k]
                 requests_sent += 1
                 try:
+                    # Read and validate the fields before counting a rule reject.
+                    fcf = [i['freeCashFlow'] for i in cf]
+                    cash = cf[0]['cashAtEndOfPeriod']
+                    if not all(map(isfinite, (*fcf, cash))):
+                        raise ValueError('unusable cash flow')
                     if v['Has Dividends or Buybacks'] < 1:
                         buyback = sum([i["commonStockRepurchased"]
                                       for i in cf])
                         if buyback < 0:
                             v['Has Dividends or Buybacks'] = 'buyback'
-                    five_year_fcf_average = sum(
-                        [i['freeCashFlow'] for i in cf])/5
+                    coverage.usable('cash flow', k)
+                    five_year_fcf_average = sum(fcf)/5
                     average_yield = round(
                         (five_year_fcf_average/v['Market Cap'])*100, 2)
                     if average_yield < 10:
@@ -159,11 +181,11 @@ class PaybackScreener:
                         continue
                     v['5Y average yield > 10%'] = average_yield
                     v['5Y average'] = five_year_fcf_average
-                    v["Cash & Equivalents"]= cf[0]["cashAtEndOfPeriod"]
+                    v["Cash & Equivalents"] = cash
                     if v['Has Dividends or Buybacks'] == 0:
                         issues.append(k)
                         continue
-                    v['fcfSum'] = [i['freeCashFlow'] for i in cf]
+                    v['fcfSum'] = fcf
                 except Exception as ex:
                     issues.append(k)
                     print(f"removing for: {ex}") if debug else None
@@ -171,20 +193,22 @@ class PaybackScreener:
             for i in issues:
                 stk_res.pop(i)
             
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase II complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
             issues = []
+            coverage.begin('balance sheet', stk_res)
             async for k, bs in self.handler.map_requests(
                     session, self.handler.get_balance_sheet, stk_res):
                 v = stk_res[k]
                 requests_sent += 1
                 try:
                     net_debt = int(bs[0]["netDebt"])
+                    current_assets = int(bs[0]["totalCurrentAssets"])
+                    total_liabilities = int(bs[0]["totalLiabilities"])
+                    coverage.usable('balance sheet', k)
                     if net_debt > 0:
                         issues.append(k)
                         continue
-                    current_assets = int(bs[0]["totalCurrentAssets"])
-                    total_liabilities = int(bs[0]["totalLiabilities"])
                     ncav = current_assets - total_liabilities
                     if ncav < 0:
                         issues.append(k)
@@ -198,10 +222,11 @@ class PaybackScreener:
             for i in issues:
                 stk_res.pop(i)
             
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase III complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
 
             issues = []
+            coverage.begin('price history', stk_res)
             async for k, hist in self.handler.map_requests(
                     session, self.handler.get_historical, stk_res):
                 v = stk_res[k]
@@ -212,13 +237,14 @@ class PaybackScreener:
                     v['5Y Price Metric'] = round(five_year_price_metric)
                     v['Current Price'] = round(hist['historical'][0]['close'], 2)
                     v['5Y Max'] = five_year_max
+                    coverage.usable('price history', k)
                 except:
                     issues.append(k)
                     continue
             
             for i in issues:
                 stk_res.pop(i)
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase IV complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
 
             issues = []
@@ -233,10 +259,11 @@ class PaybackScreener:
             for i in issues:
                 stk_res.pop(i)
             
-            starting_stocks = starting_stocks-len(issues)
+            starting_stocks = len(stk_res)
             print(f"Phase V complete.\n{len(issues)} stocks removed.\n{starting_stocks} remaining.") if debug else None
 
-            self.floats = await self.handler.get_floats()
+            if stk_res:
+                self.floats = await self.handler.get_floats()
             requests_sent +=1
 
             async for k, key_metrics_ttm in self.handler.map_requests(
@@ -257,6 +284,8 @@ class PaybackScreener:
         self.results = stk_res
         self.__calculate_packback_rating(debug)
         self.__sort_results()
+        coverage.note(len(self.results))
+        self.empty_evidence = coverage.evidence() if not self.results and coverage.verified_empty() else None
         for k, v in self.results.items():
             v.pop('fcfSum', None)
         return self.results
